@@ -3,6 +3,7 @@ use crate::{
     hooks::{self, SPLIT_DELETE, SplitDelete},
     model::{ServerExtension, ServerSplitterData},
     pool::{self, Charged, LedgerEntry, Limits, Overcommit},
+    ports,
     power::{self, MasterPowerOptions, MasterPowerResult},
     settings::{MasterPower, ServerSplitterSettingsData, SwapMode},
 };
@@ -20,7 +21,6 @@ use shared::{
         nest::Nest,
         nest_egg::NestEgg,
         nest_egg_variable::NestEggVariable,
-        node_allocation::NodeAllocation,
         server::{
             AdminApiServerLimits, ApiServer, ApiServerBandwidth, ApiServerFeatureLimits,
             CreateServerOptions, GetServer, GetServerActivityLogger, Server, ServerActivityLogger,
@@ -142,6 +142,8 @@ pub struct SplitterPort {
     pub ip_alias: Option<String>,
     pub port: i32,
     pub notes: Option<String>,
+    /// The running master still holds it: a split can't start on it until the master restarts or stops.
+    pub in_use: bool,
 }
 
 #[derive(ToSchema, Serialize)]
@@ -177,6 +179,9 @@ pub struct Pool {
     pub minimum: Minimum,
     pub allocations_free_with_master_port: i64,
     pub transferable_ports: Vec<SplitterPort>,
+    /// Whether a new split can get a port that isn't the master's: it has a free slot for one and its
+    /// node a free port.
+    pub new_port_available: bool,
     pub swap_mode: SwapMode,
     pub display_reserved: bool,
     pub health: PoolHealth,
@@ -222,12 +227,23 @@ pub struct ClientIndexResponse {
     pub master_power: Option<MasterPowerOptions>,
 }
 
-/// A created or resized split, and the power action sent to its master afterwards.
+/// A resized split, and the power action sent to its master afterwards.
 #[derive(ToSchema, Serialize)]
 pub struct SplitServerResponse {
     #[serde(flatten)]
     pub server: ApiServer,
     pub master_power: Option<MasterPowerResult>,
+}
+
+/// A created split, and the power action sent to its master afterwards.
+#[derive(ToSchema, Serialize)]
+pub struct CreatedSplitResponse {
+    #[serde(flatten)]
+    pub server: ApiServer,
+    pub master_power: Option<MasterPowerResult>,
+    /// The split took a port the running master still holds, and no power action was sent that makes
+    /// the master let go of it: the split can't start until the master has been restarted or stopped.
+    pub port_in_use: bool,
 }
 
 #[derive(ToSchema, Serialize)]
@@ -349,7 +365,8 @@ pub struct CreateSplitPayload {
     pub feature_limits: FeatureLimitsInput,
     #[garde(skip)]
     pub egg_uuid: Option<uuid::Uuid>,
-    /// Missing: one of the master's spare ports if it has one, else a new one.
+    /// Missing: a spare port of the master the split can start on right away (with a `master_power`
+    /// action any of them), else a new port, else a spare port the running master still holds.
     #[serde(default)]
     #[garde(skip)]
     pub port: Option<PortChoice>,
@@ -597,13 +614,14 @@ pub async fn resize_bounds(
     Ok((min, max))
 }
 
-fn port(allocation: &pool::TransferableAllocation) -> SplitterPort {
+fn port(allocation: &pool::TransferableAllocation, in_use: bool) -> SplitterPort {
     SplitterPort {
         uuid: allocation.server_allocation_uuid,
         ip: allocation.ip.clone(),
         ip_alias: allocation.ip_alias.clone(),
         port: allocation.port,
         notes: allocation.notes.clone(),
+        in_use,
     }
 }
 
@@ -617,8 +635,8 @@ async fn build_pool(
     usage: &pool::FeatureUsage,
     disk_usage_mb: i64,
 ) -> Result<Pool, anyhow::Error> {
-    let _ = state;
     let transferable = pool::transferable_allocations(conn, master.uuid).await?;
+    let in_use = ports::in_use(state, master, &transferable).await;
     let ledger = pool::ledger_by_master(conn, master.uuid).await?;
     let issues = health::issues(conn, master.uuid).await?;
     let owed = pool::overcommit(conn, master.uuid).await?;
@@ -634,6 +652,10 @@ async fn build_pool(
     } else {
         pool::remaining(config, &limits, usage, disk_usage_mb, None, true)
     };
+    let new_port_available = remaining.allocations > 0
+        && ports::free_allocation(state, master)
+            .await
+            .is_ok_and(|allocation| allocation.is_some());
 
     let charged = ledger.iter().fold(Charged::default(), |sum, entry| Charged {
         cpu: sum.cpu + entry.charged.cpu,
@@ -701,7 +723,12 @@ async fn build_pool(
             disk: if limits.disk > 0 { config.min_disk() } else { 0 },
         },
         allocations_free_with_master_port: with_master_port.allocations as i64,
-        transferable_ports: transferable.iter().map(port).collect(),
+        transferable_ports: transferable
+            .iter()
+            .zip(in_use)
+            .map(|(allocation, in_use)| port(allocation, in_use))
+            .collect(),
+        new_port_available,
         swap_mode: config.swap_mode,
         display_reserved: config.display_reserved_limits,
         health: PoolHealth {
@@ -1040,7 +1067,7 @@ mod post_split {
     use super::*;
 
     #[utoipa::path(post, path = "/", responses(
-        (status = CREATED, body = inline(SplitServerResponse)),
+        (status = CREATED, body = inline(CreatedSplitResponse)),
     ), request_body = inline(CreateSplitPayload))]
     pub async fn route(
         state: GetState,
@@ -1080,9 +1107,29 @@ mod post_split {
         )?;
 
         // Detached, so a dropped request can't stop it between creating the split and charging
-        // the master.
-        let (split, egg_name) =
-            tokio::spawn(create_split(state.0.clone(), master.uuid, data, start)).await??;
+        // the master, or before a split waiting for its master's port is started.
+        let (created, master_power) = tokio::spawn({
+            let (state, activity_logger) = (state.0.clone(), activity_logger.0.clone());
+            let master_uuid = master.uuid;
+            async move {
+                let created = create_split(state.clone(), master_uuid, data, start).await?;
+                let master_power =
+                    run_master_power(&state, master_uuid, master_power, activity_logger).await;
+
+                if start
+                    && master_power.as_ref().is_some_and(|result| result.ok)
+                    && let Some(port) = &created.held_port
+                {
+                    ports::start_when_free(state, created.split.uuid, port.clone());
+                }
+
+                Ok::<_, anyhow::Error>((created, master_power))
+            }
+        })
+        .await??;
+        let CreatedSplit { split, egg_name, held_port } = created;
+        let port_in_use =
+            held_port.is_some() && !master_power.as_ref().is_some_and(|result| result.ok);
 
         let mut synced = None;
         if sync_subusers {
@@ -1117,12 +1164,10 @@ mod post_split {
             )
             .await;
 
-        let master_power =
-            run_master_power(&state, master.uuid, master_power, activity_logger.0.clone()).await;
-
-        ApiResponse::new_serialized(SplitServerResponse {
+        ApiResponse::new_serialized(CreatedSplitResponse {
             server: split.into_api_object(&state, &user).await?,
             master_power,
+            port_in_use,
         })
         .with_status(StatusCode::CREATED)
         .ok()
@@ -1171,14 +1216,25 @@ mod post_split {
             .collect())
     }
 
+    struct CreatedSplit {
+        split: Server,
+        egg_name: compact_str::CompactString,
+        /// The port the split took over while the running master still held it.
+        held_port: Option<pool::TransferableAllocation>,
+    }
+
     /// Creates the split while holding the master's row lock, so the checks, the debit and the
     /// new server all see the same pool. The debit commits only once the split exists.
+    ///
+    /// Wings starts the split after its install when `start` is set, unless it took a port the master
+    /// is about to let go of (`data.master_power`): the install may be done first, so the caller starts
+    /// the split then.
     async fn create_split(
         state: State,
         master_uuid: uuid::Uuid,
         data: CreateSplitPayload,
-        start_on_completion: bool,
-    ) -> Result<(Server, compact_str::CompactString), anyhow::Error> {
+        start: bool,
+    ) -> Result<CreatedSplit, anyhow::Error> {
         let config = splitter_config(&state).await?;
 
         let mut transaction = state.database.write().begin().await?;
@@ -1220,16 +1276,33 @@ mod post_split {
 
         let usage = pool::feature_usage(&mut transaction, master.uuid).await?;
         let transferable = pool::transferable_allocations(&mut transaction, master.uuid).await?;
-        let taken = match data.port {
-            Some(PortChoice::Master { allocation_uuid }) => Some(
-                transferable
+        let releasing = data.master_power != MasterPower::None;
+        let mut new_allocation = None;
+        let (taken, held) = match data.port {
+            Some(PortChoice::Master { allocation_uuid }) => {
+                let allocation = transferable
                     .iter()
                     .find(|allocation| allocation.server_allocation_uuid == allocation_uuid)
-                    .cloned()
-                    .ok_or_else(|| rejected("That port isn't one of this server's spare ports."))?,
-            ),
-            Some(PortChoice::Node) => None,
-            None => transferable.first().cloned(),
+                    .ok_or_else(|| rejected("That port isn't one of this server's spare ports."))?;
+                let in_use =
+                    ports::in_use(&state, &master, std::slice::from_ref(allocation)).await;
+                (Some(allocation.clone()), in_use[0])
+            }
+            Some(PortChoice::Node) => (None, false),
+            None => {
+                let in_use = ports::in_use(&state, &master, &transferable).await;
+                let free_slots = master_limits.allocations as i64 - usage.allocations;
+                if !releasing
+                    && in_use.iter().all(|in_use| *in_use)
+                    && free_slots >= requested.allocations as i64
+                {
+                    new_allocation = ports::free_allocation(&state, &master).await.ok().flatten();
+                }
+                match ports::default_spare_port(&in_use, releasing, new_allocation.is_some()) {
+                    Some(index) => (Some(transferable[index].clone()), in_use[index]),
+                    None => (None, false),
+                }
+            }
         };
 
         let disk_usage_mb = pool::disk_usage_mb(&state, &master, &config)
@@ -1258,7 +1331,12 @@ mod post_split {
 
         let allocation_uuid = match &taken {
             Some(allocation) => allocation.allocation_uuid,
-            None => free_allocation(&state, &master).await?,
+            None => match new_allocation {
+                Some(allocation_uuid) => allocation_uuid,
+                None => ports::free_allocation(&state, &master)
+                    .await?
+                    .ok_or_else(|| rejected("No free allocations are available on this node."))?,
+            },
         };
 
         requested.swap = pool::split_swap(config.swap_mode, master.swap, requested.memory, 0);
@@ -1293,7 +1371,7 @@ mod post_split {
             backup_configuration_uuid: master.backup_configuration.as_ref().map(|b| b.uuid),
             allocation_uuid: Some(allocation_uuid),
             allocation_uuids: Vec::new(),
-            start_on_completion,
+            start_on_completion: start && !(held && releasing),
             skip_installer: false,
             external_id: None,
             name: data.name,
@@ -1379,45 +1457,11 @@ mod post_split {
 
         pool::refresh_and_sync(&state, &[master.uuid]).await;
 
-        Ok((split, egg.name))
-    }
-
-    /// A free allocation on the master's node for the split's primary allocation, preferring the
-    /// master's IP.
-    async fn free_allocation(state: &State, master: &Server) -> Result<uuid::Uuid, anyhow::Error> {
-        let node = master.node.fetch_cached(&state.database).await?;
-        let exclude = NodeAllocation::used_by_node_any_ip(state, &node).await?;
-
-        if let Some(master_allocation) = &master.allocation {
-            let same_ip = sqlx::query_scalar::<_, uuid::Uuid>(
-                r#"
-                SELECT node_allocations.uuid
-                FROM node_allocations
-                LEFT JOIN server_allocations ON server_allocations.allocation_uuid = node_allocations.uuid
-                WHERE node_allocations.node_uuid = $1
-                  AND node_allocations.ip = $2
-                  AND server_allocations.uuid IS NULL
-                  AND NOT (node_allocations.uuid = ANY($3))
-                ORDER BY RANDOM()
-                LIMIT 1
-                "#,
-            )
-            .bind(master.node.uuid)
-            .bind(master_allocation.allocation.ip)
-            .bind(&exclude)
-            .fetch_optional(state.database.read())
-            .await?;
-
-            if let Some(uuid) = same_ip {
-                return Ok(uuid);
-            }
-        }
-
-        NodeAllocation::get_random(&state.database, master.node.uuid, 1, 65535, 1, &exclude, None)
-            .await?
-            .first()
-            .copied()
-            .ok_or_else(|| rejected("No free allocations are available on this node."))
+        Ok(CreatedSplit {
+            split,
+            egg_name: egg.name,
+            held_port: taken.filter(|_| held),
+        })
     }
 }
 
@@ -1713,6 +1757,12 @@ mod delete_split {
         let split_name = split.name.clone();
         let split_uuid = split.uuid;
         let return_ports = query.return_port.unwrap_or(true);
+        // A restarted master binds the returned ports, which the split's container has to give up first.
+        let returned_ips = if return_ports && master_power == MasterPower::Restart {
+            ports::ips_of(&state, split_uuid).await?
+        } else {
+            Vec::new()
+        };
 
         // The delete handler returns the split's resources (and ports) to the master and syncs it.
         SPLIT_DELETE
@@ -1746,16 +1796,26 @@ mod delete_split {
                 .ok();
         }
 
-        ApiResponse::new_serialized(DeleteSplitResponse {
-            master_power: run_master_power(
-                &state,
-                master.uuid,
-                master_power,
-                activity_logger.0.clone(),
-            )
-            .await,
-        })
-        .ok()
+        // Not sent only when the ports are known to be held: a node that can't be asked fails the
+        // action itself.
+        let released = returned_ips.is_empty()
+            || ports::wait_until_released(&state, &master, split_uuid, &returned_ips)
+                .await
+                .unwrap_or(true);
+        let master_power = if released {
+            run_master_power(&state, master.uuid, master_power, activity_logger.0.clone()).await
+        } else {
+            Some(MasterPowerResult {
+                action: master_power,
+                ok: false,
+                error: Some(
+                    "the deleted split still holds its ports, so the master was left as it is"
+                        .to_string(),
+                ),
+            })
+        };
+
+        ApiResponse::new_serialized(DeleteSplitResponse { master_power }).ok()
     }
 }
 

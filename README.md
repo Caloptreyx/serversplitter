@@ -17,6 +17,11 @@ Package name: `com.caloptreyx.serversplitter` · Requires panel `>=1.2.11`
 - A **New split** drawer: name, egg and its startup variables, CPU, memory and disk as sliders
   (memory and disk in GB), feature limits, and the port. The split either takes one of the
   master's spare ports or gets a new port on the node. A live summary shows what the master keeps.
+- A running master holds its spare ports until it restarts or stops, and a split can't start on a held
+  port. The drawer therefore preselects a port the split can start on right away. When only a held
+  one is left it says so and preselects **Restart the master**, or, if the user may not do that, tells
+  them the split can't start before the master has restarted. After a restart, stop or kill the
+  split starts once its port is free.
 - The split starts after install only when the user has the **Start** permission.
 - **Resize** within the pool, never below what the split already uses.
 - **Delete** by typing the split's name, optionally returning its ports to the master.
@@ -167,6 +172,12 @@ Client, under `/api/client/servers/{server}`:
 - `POST /splitter` and `PATCH /splitter/{split}` take `master_power` (`none`, `restart`, `stop`,
   `kill`) and answer with the split plus `master_power` (`{ action, ok, error }`); `DELETE` takes
   `?master_power=` and then answers `200` with `{ master_power }` instead of `204`
+- `POST /splitter` takes the split's `port` (`{ "type": "master", "allocation_uuid": … }` or
+  `{ "type": "node" }`). Without one it picks a spare port nobody holds, then a new port, then a spare
+  port the running master still holds (with a `master_power` action, a held spare port goes before
+  a new one). `port_in_use: true` in the answer means the master still holds the split's port: restart
+  or stop the master, then start the split. `GET /splitter` marks held ports with `in_use` and says
+  whether a new port can be had (`new_port_available`)
 - `POST /splitter/{split}/subusers-sync`, `GET /splitter/{split}/subusers`
 - `PUT /splitter/{split}/subusers/{user}/custom`
 

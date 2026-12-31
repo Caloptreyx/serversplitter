@@ -110,6 +110,7 @@ function SplitOwnPage({ parent, share }: { parent: ParentServer | null; share: S
 
 export default function ServerSplitterPage() {
   const server = useServerStore((state) => state.server);
+  const masterState = useServerStore((state) => state.state);
   const { addToast } = useToast();
   const canCreate = useServerCan('splitter.create');
 
@@ -130,13 +131,15 @@ export default function ServerSplitterPage() {
       .finally(() => setLoading(false));
   };
 
+  // Which spare ports the master holds changes as it starts and stops.
   useEffect(() => {
     load();
-  }, [server.uuid]);
+  }, [server.uuid, masterState]);
 
   const openDrawer = (split: SplitEntry | null) => {
     setDrawerSplit(split);
     setDrawerOpen(true);
+    load();
   };
 
   const syncUsers = async (split: SplitEntry) => {

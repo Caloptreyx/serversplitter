@@ -80,6 +80,8 @@ export interface SplitterPort {
   ip_alias: string | null;
   port: number;
   notes: string | null;
+  /** The running master still holds it: a split can't start on it until the master restarts or stops. */
+  in_use: boolean;
 }
 
 export type SplitHealth = 'balanced' | 'drift' | 'untracked';
@@ -107,6 +109,8 @@ export interface Pool {
   allocations_free_with_master_port: number;
   /** The master's non-primary ports a new split can take over as its primary port. */
   transferable_ports: SplitterPort[];
+  /** Whether a new split can get a new port: the master has a free slot and its node a free port. */
+  new_port_available: boolean;
   swap_mode: SwapMode;
   /** When false, `reserved` is shown as free space (admin setting "display reserved limits"). */
   display_reserved: boolean;
@@ -213,6 +217,11 @@ export interface SplitChangeResult {
   masterPower: MasterPowerResult | null;
 }
 
+export interface SplitCreateResult extends SplitChangeResult {
+  /** The running master still holds the split's port and wasn't restarted or stopped: the split can't start yet. */
+  portInUse: boolean;
+}
+
 export interface SyncResult {
   added: number;
   updated: number;
@@ -256,9 +265,10 @@ function toSplitChangeResult(data: Record<string, unknown>): SplitChangeResult {
   };
 }
 
-export async function createSplit(server: string, payload: CreateSplitPayload): Promise<SplitChangeResult> {
+export async function createSplit(server: string, payload: CreateSplitPayload): Promise<SplitCreateResult> {
   const { data } = await axiosInstance.post(base(server), payload);
-  return toSplitChangeResult(data);
+  const { port_in_use: portInUse, ...split } = data;
+  return { ...toSplitChangeResult(split), portInUse };
 }
 
 export async function updateSplit(

@@ -22,14 +22,17 @@ import {
   type FeatureLimitsInput,
   getClientSplitterNests,
   type MasterPower,
+  type MasterPowerAction,
   type MasterPowerOptions,
   type NestEggItem,
   type Pool,
+  type PortChoice,
   type SplitEntry,
   type SplitterPort,
   updateSplit,
 } from '../api/client.ts';
 import MasterPowerSelect, { initialMasterPower, masterPowerOffered, reportMasterPower } from './MasterPowerSelect.tsx';
+import { defaultPortChoice, defaultPower, isPortHeld } from './splitPort.ts';
 import { formatDelta, formatResource, type PoolResourceKey, RESOURCE_LABELS } from './splitterFormat.ts';
 
 /** `max` null = no upper bound. */
@@ -50,6 +53,7 @@ const FEATURE_LABELS: Record<FeatureKey, string> = {
   schedules: 'Schedules',
 };
 const DEFAULT_RESOURCES: Resources = { cpu: 100, memory: 1024, disk: 2048 };
+const POWER_VERBS: Record<MasterPowerAction, string> = { restart: 'restarts', stop: 'stops', kill: 'kills' };
 
 const unbounded = (max: number): number | null => (max === -1 ? null : max);
 const inBound = (value: number, { min, max }: Bound) => value >= min && (max === null || value <= max);
@@ -199,17 +203,31 @@ export default function SplitDrawer({
     backups: 0,
     schedules: 0,
   });
-  const [portType, setPortType] = useState<'master' | 'node'>('node');
-  const [masterPort, setMasterPort] = useState<string | null>(null);
+  /** `null` = not picked, follows the default as the master starts and stops. */
+  const [pickedPort, setPickedPort] = useState<PortChoice | null>(null);
   const [variables, setVariables] = useState<Record<string, string>>({});
   const [syncSubusers, setSyncSubusers] = useState(false);
   const [featuresOpen, setFeaturesOpen] = useState(false);
   const [variablesOpen, setVariablesOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [power, setPower] = useState<MasterPower>('none');
+  /** `null` = not picked. */
+  const [pickedPower, setPickedPower] = useState<MasterPower | null>(null);
   const powerOffered = masterPowerOffered(masterPower, masterState);
+  const presetPower = powerOffered ? initialMasterPower(masterPower) : 'none';
 
   const transferable = pool.transferable_ports;
+  const defaultPort = defaultPortChoice(transferable, masterState, presetPower !== 'none', pool.new_port_available);
+  const portChoice =
+    pickedPort?.type === 'master' && !transferable.some((port) => port.uuid === pickedPort.allocation_uuid)
+      ? defaultPort
+      : (pickedPort ?? defaultPort);
+  const sparePort =
+    portChoice.type === 'master' ? transferable.find((port) => port.uuid === portChoice.allocation_uuid) : undefined;
+  /** The spare port the split would take while the running master still holds it. */
+  const heldPort = !split && sparePort && isPortHeld(sparePort, masterState) ? sparePort : null;
+  const power = powerOffered
+    ? (pickedPower ?? defaultPower(presetPower, heldPort !== null, masterPower?.allowed ?? []))
+    : 'none';
 
   const resourceBounds = useMemo(
     () =>
@@ -229,7 +247,7 @@ export default function SplitDrawer({
     : {
         allocations: {
           min: 1,
-          max: portType === 'master' ? pool.allocations_free_with_master_port : pool.allocations.free,
+          max: sparePort ? pool.allocations_free_with_master_port : pool.allocations.free,
         },
         databases: { min: 0, max: pool.databases.free },
         backups: { min: 0, max: pool.backups.free },
@@ -246,7 +264,8 @@ export default function SplitDrawer({
     setSubmitting(false);
     setFeaturesOpen(false);
     setVariablesOpen(false);
-    setPower(initialMasterPower(masterPower));
+    setPickedPort(null);
+    setPickedPower(null);
 
     if (split) {
       setName(split.server.name);
@@ -272,8 +291,6 @@ export default function SplitDrawer({
       ) as Resources,
     );
     setFeatures({ allocations: 1, databases: 0, backups: 0, schedules: 0 });
-    setPortType(transferable.length > 0 ? 'master' : 'node');
-    setMasterPort(transferable[0]?.uuid ?? null);
     setSyncSubusers(canCreateSubusers);
     setVariables(eggDefaults(egg));
 
@@ -315,7 +332,7 @@ export default function SplitDrawer({
   const valid =
     trimmedName.length >= 3 &&
     trimmedName.length <= 255 &&
-    (split !== null || (eggUuid !== null && (portType === 'node' || masterPort !== null))) &&
+    (split !== null || eggUuid !== null) &&
     RESOURCE_KEYS.every((key) => inBound(resources[key], resourceBounds[key])) &&
     FEATURE_KEYS.every((key) => inBound(features[key], featureBounds[key]));
   const outOfBounds = [
@@ -337,7 +354,6 @@ export default function SplitDrawer({
     setSubmitting(true);
 
     try {
-      const masterPowerChoice = powerOffered ? power : 'none';
       if (split) {
         const result = await updateSplit(serverUuid, split.server.uuid, {
           name: trimmedName,
@@ -347,7 +363,7 @@ export default function SplitDrawer({
           memory: resources.memory,
           disk: resources.disk,
           feature_limits: features,
-          master_power: masterPowerChoice,
+          master_power: power,
         });
         reportMasterPower(addToast, `${trimmedName} resized`, result.masterPower);
       } else {
@@ -363,13 +379,18 @@ export default function SplitDrawer({
           memory: resources.memory,
           disk: resources.disk,
           feature_limits: features,
-          port:
-            portType === 'master' && masterPort ? { type: 'master', allocation_uuid: masterPort } : { type: 'node' },
+          port: portChoice,
           variables: changed.length > 0 ? changed : undefined,
           sync_subusers: canCreateSubusers && syncSubusers,
-          master_power: masterPowerChoice,
+          master_power: power,
         });
         reportMasterPower(addToast, `${trimmedName} created`, result.masterPower);
+        if (result.portInUse) {
+          addToast(
+            `${trimmedName} can't start yet: ${masterName} uses its port until it restarts. Start ${trimmedName} after that.`,
+            'warning',
+          );
+        }
       }
 
       onClose();
@@ -467,8 +488,12 @@ export default function SplitDrawer({
             <SegmentedControl
               fullWidth
               orientation={isPhone ? 'vertical' : 'horizontal'}
-              value={portType}
-              onChange={(value) => setPortType(value as 'master' | 'node')}
+              value={portChoice.type}
+              onChange={(value) =>
+                setPickedPort(
+                  value === 'master' ? defaultPortChoice(transferable, masterState, true, false) : { type: 'node' },
+                )
+              }
               data={[
                 {
                   value: 'master',
@@ -479,16 +504,27 @@ export default function SplitDrawer({
                 { value: 'node', label: 'New port' },
               ]}
             />
-            {portType === 'master' && transferable.length > 1 && (
+            {sparePort && transferable.length > 1 && (
               <Select
                 aria-label='Port to take'
                 data={transferable.map((port) => ({
                   value: port.uuid,
                   label: port.notes ? `${portLabel(port)} (${port.notes})` : portLabel(port),
                 }))}
-                value={masterPort}
-                onChange={setMasterPort}
+                value={sparePort.uuid}
+                onChange={(uuid) => uuid && setPickedPort({ type: 'master', allocation_uuid: uuid })}
               />
+            )}
+            {heldPort && (
+              <Alert color={power === 'none' ? 'yellow' : 'blue'} icon={faTriangleExclamation}>
+                {masterName} is running and uses {portLabel(heldPort)} until it restarts.{' '}
+                {power !== 'none'
+                  ? `Creating the split ${POWER_VERBS[power]} ${masterName} right away.`
+                  : powerOffered
+                    ? "Choose below what happens to it, or the split installs but can't start."
+                    : `You can't restart it from here, so the split installs but can't start. Start the split after ${masterName} has restarted.`}
+                {power === 'none' && pool.new_port_available && ' With a new port it starts right away.'}
+              </Alert>
             )}
             {transferable.length === 0 && (
               <p className='text-xs text-(--mantine-color-dimmed)'>
@@ -583,29 +619,35 @@ export default function SplitDrawer({
         {!split && (
           <p className='flex items-start gap-2 text-xs text-(--mantine-color-dimmed)'>
             <FontAwesomeIcon icon={faCircleInfo} className='mt-0.5' />
-            {canStart
-              ? 'The split installs and starts by itself.'
-              : "The split installs by itself but won't start by itself; you need the Start permission."}
+            {!canStart
+              ? "The split installs by itself but won't start by itself; you need the Start permission."
+              : !heldPort
+                ? 'The split installs and starts by itself.'
+                : power !== 'none'
+                  ? `The split installs, then starts once ${masterName} has let go of its port.`
+                  : `The split installs, but can't start until ${masterName} has restarted.`}
           </p>
         )}
 
         {outOfBounds.length > 0 && (
           <p className='text-xs text-(--mantine-color-red-text)'>
             Out of range: {outOfBounds.join(', ')}.
-            {!split && portType === 'node' && pool.allocations.free < 1 && transferable.length > 0
+            {!split && !sparePort && pool.allocations.free < 1 && transferable.length > 0
               ? ` ${masterName} has no free port slot; take one of its spare ports instead.`
               : ''}
           </p>
         )}
 
-        {powerOffered && masterPower && <MasterPowerSelect options={masterPower} value={power} onChange={setPower} />}
+        {powerOffered && masterPower && (
+          <MasterPowerSelect options={masterPower} value={power} onChange={setPickedPower} />
+        )}
 
         <div className='flex justify-end gap-2'>
           <Button variant='default' onClick={onClose}>
             Cancel
           </Button>
           <Button loading={submitting} disabled={!valid || tooSmall.length > 0} onClick={submit}>
-            {split ? 'Save' : 'Create split'}
+            {split ? 'Save' : power === 'none' ? 'Create split' : `Create split and ${power} master`}
           </Button>
         </div>
       </div>
